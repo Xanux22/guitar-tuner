@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#14161a">
+<title>Guitar &amp; Bass Tuner</title>
+<style>
+:root{color-scheme:dark;--bg:#14161a;--card:#1f232a;--text:#f2f3f5;--dim:#9aa3af;--accent:#ffb020;--ok:#3ddc84}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.4 system-ui,sans-serif;padding:12px 16px calc(24px + env(safe-area-inset-bottom));max-width:480px;margin-inline:auto;text-align:center}
+header{display:flex;justify-content:space-between;align-items:center;gap:8px}
+h1{font-size:18px;margin:0}
+button,select{font:inherit;color:var(--text);background:var(--card);border:2px solid transparent;border-radius:12px;padding:10px 14px;min-height:46px;cursor:pointer}
+button:focus-visible,select:focus-visible{outline:3px solid var(--accent)}
+select{width:100%;margin-top:10px}
+#note{font-size:110px;font-weight:700;line-height:1.1;margin-top:8px}
+#note sub{font-size:32px;color:var(--dim)}
+#meter{position:relative;height:56px;margin:4px 0;background:linear-gradient(90deg,var(--card) 45%,#1d4d33 45% 55%,var(--card) 55%);border-radius:12px}
+#needle{position:absolute;top:4px;bottom:4px;left:50%;width:5px;margin-left:-2.5px;border-radius:3px;background:var(--accent);transition:left .12s}
+#info{color:var(--dim);min-height:22px}
+#hint{font-size:24px;font-weight:600;min-height:68px;margin:6px 0}
+.ok #note,.ok #hint{color:var(--ok)}
+.ok #needle{background:var(--ok)}
+#strings{display:flex;flex-wrap:wrap;justify-content:center;gap:8px;margin:8px 0}
+#strings button{flex:1 0 28%;font-size:20px}
+#strings button.near{border-color:var(--dim)}
+#strings button[aria-pressed=true]{border-color:var(--accent)}
+#mic{width:100%;background:var(--accent);color:#14161a;font-weight:700;margin-top:10px}
+#help{color:var(--dim);font-size:14px}
+</style>
+</head>
+<body>
+<header><h1 id="title"></h1><button id="lang" type="button"></button></header>
+<select id="tuning"></select>
+<main id="screen">
+  <div id="note">–</div>
+  <div id="meter" aria-hidden="true"><div id="needle"></div></div>
+  <div id="info"></div>
+  <div id="hint" role="status"></div>
+</main>
+<div id="strings"></div>
+<button id="mic" type="button"></button>
+<p id="help"></p>
+
+<script>
+/*core*/
+// [group, name, notes from thickest to thinnest]
+const TUNINGS = [
+  ['g','Standard','E2 A2 D3 G3 B3 E4'],
+  ['g','Eb Standard','Eb2 Ab2 Db3 Gb3 Bb3 Eb4'],
+  ['g','D Standard','D2 G2 C3 F3 A3 D4'],
+  ['g','Drop D','D2 A2 D3 G3 B3 E4'],
+  ['g','Drop C','C2 G2 C3 F3 A3 D4'],
+  ['g','Drop B','B1 F#2 B2 E3 G#3 C#4'],
+  ['g','DADGAD','D2 A2 D3 G3 A3 D4'],
+  ['g','Open G','D2 G2 D3 G3 B3 D4'],
+  ['g','Open D','D2 A2 D3 F#3 A3 D4'],
+  ['g','Open E','E2 B2 E3 G#3 B3 E4'],
+  ['b','Standard · 4','E1 A1 D2 G2'],
+  ['b','Eb Standard · 4','Eb1 Ab1 Db2 Gb2'],
+  ['b','D Standard · 4','D1 G1 C2 F2'],
+  ['b','Drop D · 4','D1 A1 D2 G2'],
+  ['b','BEAD · 4','B0 E1 A1 D2'],
+  ['b','Standard · 5','B0 E1 A1 D2 G2'],
+  ['b','Standard · 6','B0 E1 A1 D2 G2 C3'],
+];
+function freqOf(note){
+  const [, l, acc, oct] = note.match(/^([A-G])([#b]?)(\d)$/);
+  const semi = {C:0,D:2,E:4,F:5,G:7,A:9,B:11}[l] + (acc === '#') - (acc === 'b');
+  return 440 * 2 ** (((+oct + 1) * 12 + semi - 69) / 12);
+}
+const centsBetween = (f, target) => 1200 * Math.log2(f / target);
+function nearest(f, notes){
+  let best = 0;
+  notes.forEach((n, i) => { if (Math.abs(centsBetween(f, freqOf(n))) < Math.abs(centsBetween(f, freqOf(notes[best])))) best = i; });
+  return best;
+}
+// YIN pitch detection; returns Hz or null
+function detectPitch(buf, rate, fmin, fmax){
+  let energy = 0;
+  for (const v of buf) energy += v * v;
+  if (Math.sqrt(energy / buf.length) < 0.003) return null;
+  // average neighbouring samples down to a lower rate: up to 16x less work, so phones keep up
+  const k = Math.max(1, Math.min(4, Math.floor(rate / (fmax * 16))));
+  if (k > 1){
+    const src = buf;
+    buf = new Float32Array(Math.floor(src.length / k));
+    for (let i = 0; i < buf.length; i++){ let s = 0; for (let j = 0; j < k; j++) s += src[i * k + j]; buf[i] = s / k; }
+    rate /= k;
+  }
+  const max = Math.ceil(rate / fmin), min = Math.floor(rate / fmax), w = buf.length - max;
+  const d = new Float32Array(max + 1);
+  d[0] = 1;
+  let sum = 0;
+  for (let t = 1; t <= max; t++){
+    let s = 0;
+    for (let i = 0; i < w; i++){ const x = buf[i] - buf[i + t]; s += x * x; }
+    sum += s;
+    d[t] = sum ? s * t / sum : 1;
+  }
+  let tau = -1;
+  for (let t = min; t < max; t++){
+    if (d[t] < 0.15){ while (t + 1 < max && d[t + 1] < d[t]) t++; tau = t; break; }
+  }
+  if (tau < 0){
+    tau = min;
+    for (let t = min; t < max; t++) if (d[t] < d[tau]) tau = t;
+    if (d[tau] > 0.3) return null;
+  }
+  const a = d[tau - 1], b = d[tau], c = d[tau + 1];
+  const shift = (a - c) / (2 * (a - 2 * b + c) || 1);
+  return rate / (tau + (Math.abs(shift) < 1 ? shift : 0));
+}
+const range = notes => [freqOf(notes[0]) * 0.75, freqOf(notes[notes.length - 1]) * 1.6];
+/*end*/
+
+const T = {
+  uk:{title:'Тюнер гітари й баса',g:'Гітара',b:'Бас',tuning:'Стрій',start:'🎤 Увімкнути мікрофон',stop:'Вимкнути мікрофон',
+      play:'Зіграй одну струну',press:'Натисни кнопку внизу й зіграй струну',up:'↑ Підтягни',down:'↓ Попусти',ok:'✓ Налаштовано',
+      auto:'Струна визначається сама',locked:'Обрана струна',tone:'Звучить еталон…',
+      help:'Натисни струну, щоб почути її звук і налаштовувати саме її. Натисни ще раз, щоб повернути авторежим. Немає звуку на iPhone? Вимкни беззвучний режим.',
+      denied:'Доступ до мікрофона заборонено. Дозволь його в налаштуваннях браузера й спробуй ще раз. Якщо відкрив із Telegram чи Instagram, відкрий у Safari або Chrome.',
+      nomic:'Мікрофон недоступний. Відкрий сайт у Safari або Chrome, а не всередині Telegram чи Instagram.',lang:'EN',string:'Струна'},
+  en:{title:'Guitar & Bass Tuner',g:'Guitar',b:'Bass',tuning:'Tuning',start:'🎤 Turn on microphone',stop:'Turn off microphone',
+      play:'Play one string',press:'Tap the button below and play a string',up:'↑ Tune up',down:'↓ Tune down',ok:'✓ In tune',
+      auto:'String is detected automatically',locked:'Selected string',tone:'Playing reference…',
+      help:'Tap a string to hear it and tune only that one. Tap again to return to auto. No sound on iPhone? Turn silent mode off.',
+      denied:'Microphone access was denied. Allow it in your browser settings and try again. If you opened it from Telegram or Instagram, open it in Safari or Chrome.',
+      nomic:'Microphone is not available. Open this site in Safari or Chrome, not inside Telegram or Instagram.',lang:'УКР',string:'String'},
+};
+const $ = id => document.getElementById(id);
+const store = {get:k => { try { return localStorage.getItem(k); } catch { return null; } }, set:(k, v) => { try { localStorage.setItem(k, v); } catch {} }};
+let lang = store.get('lang') || (/^(uk|ru)/i.test(navigator.language) ? 'uk' : 'en');
+let tuning = TUNINGS[+store.get('tuning')] ? +store.get('tuning') : 0;
+let locked = null, ctx, stream, source, analyser, timer, error = '', muteUntil = 0, lastSound = 0, history = [], starting = false;
+const notes = () => TUNINGS[tuning][2].split(' ');
+const noteHTML = n => n.slice(0, -1) + '<sub>' + n.slice(-1) + '</sub>';
+
+function render(){
+  const t = T[lang];
+  document.documentElement.lang = lang;
+  $('title').textContent = t.title;
+  $('lang').textContent = t.lang;
+  $('help').textContent = t.help;
+  $('mic').textContent = stream ? t.stop : t.start;
+  $('tuning').setAttribute('aria-label', t.tuning);
+  $('tuning').innerHTML = ['g','b'].map(g => `<optgroup label="${t[g]}">` +
+    TUNINGS.map((u, i) => u[0] === g ? `<option value="${i}">${t[g]}: ${u[1]}</option>` : '').join('') + '</optgroup>').join('');
+  $('tuning').value = tuning;
+  $('strings').innerHTML = notes().map((n, i) =>
+    `<button type="button" data-i="${i}" aria-pressed="${locked === i}" aria-label="${t.string} ${n}">${n}</button>`).join('');
+  idle();
+}
+function idle(){
+  const t = T[lang];
+  history = [];
+  $('screen').className = '';
+  $('note').innerHTML = locked === null ? '–' : noteHTML(notes()[locked]);
+  $('needle').style.left = '50%';
+  $('info').textContent = locked === null ? t.auto : t.locked;
+  $('hint').textContent = error ? t[error] : stream ? t.play : t.press;
+}
+function show(f){
+  const t = T[lang], list = notes();
+  const i = locked ?? nearest(f, list);
+  const c = centsBetween(f, freqOf(list[i]));
+  const ok = Math.abs(c) <= 5;
+  $('screen').className = ok ? 'ok' : '';
+  $('note').innerHTML = noteHTML(list[i]);
+  $('needle').style.left = 50 + Math.max(-50, Math.min(50, c)) + '%';
+  $('info').textContent = `${f.toFixed(1)} Hz · ${c > 0 ? '+' : ''}${Math.round(c)} ¢`;
+  const hint = ok ? t.ok : c < 0 ? t.up : t.down;
+  if ($('hint').textContent !== hint) $('hint').textContent = hint; // don't re-announce to screen readers
+  [...$('strings').children].forEach((b, k) => b.classList.toggle('near', k === i));
+}
+function tick(){
+  const now = performance.now();
+  if (now < muteUntil) return;
+  const buf = new Float32Array(analyser.fftSize);
+  analyser.getFloatTimeDomainData(buf);
+  const f = detectPitch(buf, ctx.sampleRate, ...range(notes()));
+  if (!f){ if (now - lastSound > 1500) idle(); return; }
+  if (now - lastSound > 400) history = [];
+  lastSound = now;
+  history = [...history, f].slice(-5);
+  show([...history].sort((a, b) => a - b)[history.length >> 1]);
+}
+function audio(){
+  ctx ??= new (window.AudioContext || window.webkitAudioContext)();
+  if (ctx.state !== 'running') ctx.resume();
+}
+function stopMic(){
+  clearInterval(timer);
+  stream?.getTracks().forEach(tr => tr.stop());
+  stream = null;
+}
+async function startMic(){
+  try {
+    audio(); // must run inside the tap, before any await (iOS)
+    stream = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false, noiseSuppression:false, autoGainControl:false}});
+    analyser = ctx.createAnalyser();
+    analyser.fftSize = 8192;
+    source = ctx.createMediaStreamSource(stream); // kept in a variable so it is not garbage collected
+    source.connect(analyser);
+    timer = setInterval(tick, 100);
+    error = '';
+  } catch (e) {
+    stopMic();
+    error = e.name === 'NotAllowedError' ? 'denied' : 'nomic';
+  }
+}
+function playTone(freq){
+  audio();
+  // harmonics, because phone speakers cannot reproduce a bare low bass sine
+  const wave = ctx.createPeriodicWave(new Float32Array(9), new Float32Array([0,1,.8,.6,.45,.3,.2,.15,.1]));
+  const osc = ctx.createOscillator(), gain = ctx.createGain(), now = ctx.currentTime;
+  osc.setPeriodicWave(wave);
+  osc.frequency.value = freq;
+  gain.gain.setValueAtTime(0.0001, now);
+  gain.gain.exponentialRampToValueAtTime(0.6, now + 0.03);
+  gain.gain.exponentialRampToValueAtTime(0.0001, now + 2);
+  osc.connect(gain).connect(ctx.destination);
+  osc.start(now);
+  osc.stop(now + 2);
+  muteUntil = performance.now() + 2400;
+}
+
+$('mic').onclick = async () => {
+  if (starting) return;
+  if (stream) stopMic();
+  else { starting = true; await startMic(); starting = false; }
+  render();
+};
+$('lang').onclick = () => { lang = lang === 'uk' ? 'en' : 'uk'; store.set('lang', lang); render(); };
+$('tuning').onchange = e => { tuning = +e.target.value; locked = null; store.set('tuning', tuning); render(); };
+$('strings').onclick = e => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  const i = +b.dataset.i;
+  locked = locked === i ? null : i;
+  if (locked !== null) playTone(freqOf(notes()[i]));
+  render();
+  if (locked !== null) $('hint').textContent = T[lang].tone;
+  if (locked !== null) setTimeout(() => { if (!stream && performance.now() >= muteUntil) idle(); }, 2450);
+  $('strings').children[i].focus();
+};
+render();
+</script>
+</body>
+</html>
